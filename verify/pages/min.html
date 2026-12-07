@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><style>li{min-height:30px;border:1px solid #999;margin:2px;list-style:none}</style></head>
+<body>
+<ul id="l">
+	<li data-id="a">A</li>
+	<li data-id="b">B</li>
+	<li data-id="c">C</li>
+	<li data-id="d">D</li>
+	<li data-id="e">E</li>
+</ul>
+<script src="/Sortable.min.js"></script>
+<script>
+	window.__errors = [];
+	window.addEventListener('error', function (e) { window.__errors.push(e.message); });
+	window.__ends = [];
+	new Sortable(document.getElementById('l'), {
+		animation: 0,
+		onEnd: function (e) { window.__ends.push([e.oldIndex, e.newIndex]); }
+	});
+</script>
+</body>
+</html>

@@ -23,6 +23,9 @@ export default {
 	},
 	pluginEvent(eventName, sortable, evt) {
 		this.eventCanceled = false;
+		// Keyboard and other synthetic paths may call hooks without a full
+		// event payload; always provide an object to attach `cancel` to.
+		evt = evt || {};
 		evt.cancel = () => {
 			this.eventCanceled = true;
 		};

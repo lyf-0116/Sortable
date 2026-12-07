@@ -149,6 +149,7 @@ var sortable = new Sortable(el, {
 	dragoverBubble: false,
 	removeCloneOnHide: true, // Remove the clone element when it is not showing, rather than just hiding it
 	emptyInsertThreshold: 5, // px, distance mouse must be from empty sortable to insert drag element into it
+	keyboard: true, // Enable keyboard reordering (Tab / Space / Arrow keys / Escape)
 
 
 	setData: function (/** DataTransfer */dataTransfer, /** HTMLElement*/dragEl) {
@@ -534,6 +535,27 @@ Warning: For `:empty` to work, it must have no node inside (even text one).
 
 Demo:
 https://jsbin.com/yunakeg/edit?html,css,js,output
+
+---
+
+
+#### `keyboard` option
+Keyboard reordering is enabled by default (`keyboard: true`). Sortable makes every
+draggable item focusable (`tabindex="0"`), so `Tab` moves through the items one by one.
+
+Keyboard interaction follows the same lifecycle and events as pointer dragging:
+
+- `Tab` — move focus between items.
+- `Space` or `Enter` — pick up the focused item (fires `choose`/`start`).
+- `ArrowUp`/`ArrowDown` (vertical lists) or `ArrowLeft`/`ArrowRight` (horizontal lists) — move the picked item one slot per press (fires `change` with the updated indices).
+- `Space` or `Enter` — drop the item (fires `unchoose`/`update`/`sort`/`end` and calls `store.set` when a `store` is configured).
+- `Escape` — cancel and restore the item to its original position.
+
+Focus stays on the moved item after every swap and after dropping, so arrow keys keep
+working without a mouse click. The keyboard path reuses the pointer finalization, so
+plugin hooks (including AutoScroll and `revertOnSpill`/`removeOnSpill`) receive the same
+event payload shape. Set `keyboard: false` to disable the feature and the added
+`tabindex` attributes.
 
 ---
 ### Event object ([demo](https://jsbin.com/fogujiv/edit?js,output))

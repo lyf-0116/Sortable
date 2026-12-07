@@ -137,7 +137,10 @@ let dragEl,
 	ghostRelativeParentInitialScroll = [], // (left, top)
 
 	_silent = false,
-	savedInputChecked = [];
+	savedInputChecked = [],
+
+	// Keyboard-driven drag session (the pointer/touch path never sets these)
+	keyboardDrag = false;
 
 	/** @const */
 	const documentExists = typeof document !== 'undefined',
@@ -396,7 +399,9 @@ function Sortable(el, options) {
 		fallbackOffset: {x: 0, y: 0},
 		// Disabled on Safari: #1571; Enabled on Safari IOS: #2244
 		supportPointer: Sortable.supportPointer !== false && ('PointerEvent' in window) && (!Safari || IOS),
-		emptyInsertThreshold: 5
+		emptyInsertThreshold: 5,
+		// Enable keyboard (Tab / Space / Arrow keys) reordering of items
+		keyboard: true
 	};
 
 	PluginManager.initializePlugins(this, el, defaults);
@@ -434,6 +439,12 @@ function Sortable(el, options) {
 	if (this.nativeDraggable) {
 		on(el, 'dragover', this);
 		on(el, 'dragenter', this);
+	}
+
+	// Keyboard accessibility: make items reachable via Tab and handle keys
+	if (options.keyboard !== false) {
+		this._setupKeyboard();
+		on(el, 'keydown', this._onKeyDown);
 	}
 
 	sortables.push(this.el);
@@ -1354,6 +1365,429 @@ Sortable.prototype = /** @lends Sortable.prototype */ {
 		off(document, 'selectstart', this);
 	},
 
+	/**
+	 * Keyboard accessibility support.
+	 *
+	 * Draggable items are made focusable so Tab reaches every condition.
+	 * Space/Enter picks the focused item up, arrow keys move it one slot at a
+	 * time, Space/Enter confirms (running the same finalization, event
+	 * dispatch and store persistence as the pointer path) and Escape reverts.
+	 * The pointer/touch drag path is untouched.
+	 */
+	_setupKeyboard: function () {
+		this._keyboardTabIndexItems = [];
+		let el = this.el,
+			options = this.options;
+
+		Array.prototype.forEach.call(el.children, function (child) {
+			if (!closest(child, options.draggable, el, false)) return;
+			if (child.getAttribute('tabindex') == null) {
+				child.setAttribute('tabindex', '0');
+				this._keyboardTabIndexItems.push(child);
+			}
+		}, this);
+	},
+
+	_teardownKeyboard: function () {
+		(this._keyboardTabIndexItems || []).forEach(function (child) {
+			if (child && child.getAttribute('tabindex') === '0') {
+				child.removeAttribute('tabindex');
+			}
+		});
+		this._keyboardTabIndexItems = [];
+	},
+
+	_onKeyDown: function (/**KeyboardEvent*/evt) {
+		let options = this.options;
+
+		if (options.keyboard === false || options.disabled || !evt) return;
+
+		let key = _keyboardEventKey(evt),
+			isPickKey = key === ' ' || key === 'Spacebar' || evt.keyCode === 32,
+			isConfirmKey = key === 'Enter' || evt.keyCode === 13,
+			isCancelKey = key === 'Escape' || key === 'Esc' || evt.keyCode === 27;
+
+		// Keys belonging to a keyboard drag owned by this Sortable instance.
+		if (keyboardDrag && Sortable.active === this && dragEl) {
+			if (isCancelKey) {
+				evt.preventDefault();
+				evt.stopPropagation();
+				this._keyboardCancel(evt);
+				return;
+			}
+
+			if (isPickKey || isConfirmKey) {
+				if (evt.repeat) {
+					evt.preventDefault();
+					return;
+				}
+				evt.preventDefault();
+				evt.stopPropagation();
+				this._keyboardDrop(evt);
+				return;
+			}
+
+			let direction = this._keyboardArrowDirection(key, evt);
+			if (direction !== 0) {
+				evt.preventDefault();
+				evt.stopPropagation();
+				this._keyboardMove(direction, evt);
+			}
+			return;
+		}
+
+		if (!isPickKey && !isConfirmKey) return;
+
+		let target = closest(evt.target, options.draggable, this.el, false);
+		if (!target || target.parentNode !== this.el) return;
+
+		// A pointer/touch drag (or another Sortable) already owns the global state.
+		if (dragEl) return;
+
+		// When a handle is configured, keys from a descendant are only accepted
+		// from the handle itself; the focused item itself always works.
+		if (options.handle && evt.target !== target &&
+			!closest(evt.target, options.handle, this.el, false)) {
+			return;
+		}
+
+		if (target.animated) return;
+
+		// Filtered items cannot be picked up via keyboard either.
+		if (this._keyboardCheckFilter(evt, target)) {
+			evt.preventDefault();
+			evt.stopPropagation();
+			return;
+		}
+
+		if (evt.repeat) {
+			evt.preventDefault();
+			return;
+		}
+
+		evt.preventDefault();
+		evt.stopPropagation();
+		this._keyboardStart(evt, target);
+	},
+
+	_keyboardArrowDirection: function (key, evt) {
+		let vertical = this._getDirection(evt, dragEl) === 'vertical';
+
+		if (vertical) {
+			if (key === 'ArrowDown' || key === 'Down') return 1;
+			if (key === 'ArrowUp' || key === 'Up') return -1;
+		} else {
+			if (key === 'ArrowRight' || key === 'Right') return 1;
+			if (key === 'ArrowLeft' || key === 'Left') return -1;
+		}
+
+		return 0;
+	},
+
+	/**
+	 * Builds an event-like object with the same fields/plugins rely on
+	 * (coordinates, target, preventDefault/stopPropagation) so the keyboard
+	 * path can flow through the pointer lifecycle and plugin hooks.
+	 */
+	_keyboardNormalizeEvent: function (keyEvt, target) {
+		target = target || dragEl;
+		let rect = target && target.getBoundingClientRect ? getRect(target) : null,
+			event = {
+				type: (keyEvt && keyEvt.type) || 'keydown',
+				key: keyEvt && keyEvt.key,
+				keyCode: keyEvt && keyEvt.keyCode,
+				which: keyEvt && keyEvt.which,
+				shiftKey: !!(keyEvt && keyEvt.shiftKey),
+				ctrlKey: !!(keyEvt && keyEvt.ctrlKey),
+				altKey: !!(keyEvt && keyEvt.altKey),
+				metaKey: !!(keyEvt && keyEvt.metaKey),
+				target: target,
+				currentTarget: this.el,
+				clientX: rect ? Math.round(rect.left + rect.width / 2) : 0,
+				clientY: rect ? Math.round(rect.top + rect.height / 2) : 0,
+				cancelable: true,
+				bubbles: true,
+				defaultPrevented: !!(keyEvt && keyEvt.defaultPrevented),
+				isTrusted: !!(keyEvt && keyEvt.isTrusted),
+				originalEvent: keyEvt || null
+			};
+
+		event.preventDefault = function () {
+			keyEvt && keyEvt.preventDefault && keyEvt.preventDefault();
+		};
+		event.stopPropagation = function () {
+			keyEvt && keyEvt.stopPropagation && keyEvt.stopPropagation();
+		};
+		event.stopImmediatePropagation = function () {
+			keyEvt && keyEvt.stopImmediatePropagation && keyEvt.stopImmediatePropagation();
+		};
+
+		return event;
+	},
+
+	_keyboardCheckFilter: function (evt, target) {
+		let options = this.options,
+			filter = options.filter,
+			originalTarget = evt.target && evt.target.shadowRoot &&
+				((evt.path && evt.path[0]) || (evt.composedPath && evt.composedPath()[0])) || evt.target;
+
+		if (!filter) return false;
+
+		if (typeof filter === 'function') {
+			if (filter.call(this, evt, target, this)) {
+				_dispatchEvent({
+					sortable: this,
+					rootEl: originalTarget,
+					name: 'filter',
+					targetEl: target,
+					toEl: this.el,
+					fromEl: this.el
+				});
+				pluginEvent('filter', this, { evt });
+				options.preventOnFilter && evt.preventDefault();
+				return true;
+			}
+			return false;
+		}
+
+		let matched = filter.split(',').some((criteria) => {
+			criteria = closest(originalTarget, criteria.trim(), this.el, false);
+			if (criteria) {
+				_dispatchEvent({
+					sortable: this,
+					rootEl: criteria,
+					name: 'filter',
+					targetEl: target,
+					fromEl: this.el,
+					toEl: this.el
+				});
+				pluginEvent('filter', this, { evt });
+				return true;
+			}
+			return false;
+		});
+
+		if (matched) {
+			options.preventOnFilter && evt.preventDefault();
+		}
+
+		return matched;
+	},
+
+	_keyboardStart: function (keyEvt, target) {
+		let _this = this,
+			options = this.options,
+			normEvt = this._keyboardNormalizeEvent(keyEvt, target);
+
+		if (dragEl) return;
+
+		rootEl = this.el;
+		dragEl = target;
+		parentEl = target.parentNode;
+		nextEl = target.nextSibling;
+		lastDownEl = target;
+		activeGroup = options.group;
+
+		Sortable.dragged = target;
+
+		oldIndex = index(target);
+		oldDraggableIndex = index(target, options.draggable);
+		newIndex = oldIndex;
+		newDraggableIndex = oldDraggableIndex;
+
+		keyboardDrag = true;
+		moved = true;
+		awaitingDragStarted = false;
+
+		dragEl.style['will-change'] = 'all';
+
+		pluginEvent('delayEnded', _this, { evt: normEvt });
+		if (Sortable.eventCanceled) {
+			_this._keyboardAbort();
+			return;
+		}
+
+		// Choose lifecycle (same events/classes as the pointer path).
+		_dispatchEvent({
+			sortable: _this,
+			name: 'choose',
+			originalEvent: normEvt
+		});
+		toggleClass(dragEl, options.chosenClass, true);
+
+		pluginEvent('dragStart', _this, { evt: normEvt });
+		if (Sortable.eventCanceled) {
+			_this._onDrop(normEvt);
+			return;
+		}
+
+		dragEl.setAttribute && dragEl.setAttribute('aria-grabbed', 'true');
+
+		toggleClass(dragEl, options.ghostClass, true);
+		Sortable.active = _this;
+
+		pluginEvent('dragStarted', _this, { evt: normEvt });
+
+		_dispatchEvent({
+			sortable: _this,
+			name: 'start',
+			originalEvent: normEvt
+		});
+
+		// The moved node keeps focus; re-assert it so key handling never drops.
+		try {
+			target.focus();
+		} catch (err) {
+		}
+	},
+
+	_keyboardAbort: function () {
+		if (dragEl) {
+			toggleClass(dragEl, this.options.chosenClass, false);
+			toggleClass(dragEl, this.options.ghostClass, false);
+			dragEl.removeAttribute && dragEl.removeAttribute('aria-grabbed');
+			dragEl.style['will-change'] = '';
+		}
+		keyboardDrag = false;
+		this._nulling();
+	},
+
+	/**
+	 * Moves the picked item exactly one draggable slot in `direction`
+	 * (1 = forward/down/right, -1 = backward/up/left). Every key press is
+	 * handled synchronously against the live DOM, so rapid repeated presses
+	 * each move one slot and reported indices always match the order.
+	 */
+	_keyboardMove: function (direction, keyEvt) {
+		if (!keyboardDrag || !dragEl || !rootEl) return;
+		if (this.options.sort === false) return;
+
+		let options = this.options,
+			parent = dragEl.parentNode,
+			siblings = [],
+			currentIndex,
+			targetIndex,
+			target;
+
+		Array.prototype.forEach.call(parent.children, function (child) {
+			if (closest(child, options.draggable, rootEl, false)) {
+				siblings.push(child);
+			}
+		});
+
+		currentIndex = siblings.indexOf(dragEl);
+		if (currentIndex === -1) return;
+
+		targetIndex = currentIndex + direction;
+		if (targetIndex < 0 || targetIndex >= siblings.length) {
+			return; // Already at the edge of the list.
+		}
+
+		target = siblings[targetIndex];
+
+		this.captureAnimationState();
+
+		if (direction > 0) {
+			// Place dragEl immediately after target (before target's next sibling).
+			let reference = target.nextElementSibling;
+			if (reference && reference.parentNode === parent) {
+				parent.insertBefore(dragEl, reference);
+			} else {
+				parent.appendChild(dragEl);
+			}
+		} else {
+			// Place dragEl immediately before target.
+			parent.insertBefore(dragEl, target);
+		}
+
+		parentEl = dragEl.parentNode;
+
+		newIndex = index(dragEl);
+		newDraggableIndex = index(dragEl, options.draggable);
+		lastTarget = target;
+		lastDirection = direction;
+
+		let normEvt = this._keyboardNormalizeEvent(keyEvt, dragEl);
+
+		// Per-move change notification with indices matching the real DOM order.
+		_dispatchEvent({
+			sortable: this,
+			name: 'change',
+			toEl: parentEl,
+			newIndex,
+			newDraggableIndex,
+			originalEvent: normEvt
+		});
+
+		this.animateAll();
+
+		try {
+			if (document.activeElement !== dragEl) {
+				dragEl.focus();
+			}
+		} catch (err) {
+		}
+
+		// Keep a long column (the filter conditions) following the item.
+		if (dragEl.scrollIntoView) {
+			try {
+				dragEl.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+			} catch (err) {
+				try { dragEl.scrollIntoView(); } catch (err2) {}
+			}
+		}
+	},
+
+	_keyboardDrop: function (keyEvt) {
+		if (!keyboardDrag || !dragEl) {
+			keyboardDrag = false;
+			return;
+		}
+
+		let target = dragEl,
+			normEvt = this._keyboardNormalizeEvent(keyEvt, target);
+
+		if (target.removeAttribute) {
+			target.removeAttribute('aria-grabbed');
+		}
+
+		// Reuse the pointer finalization: drop plugin hooks, unchoose/update/
+		// sort/end events, store persistence and shared state cleanup.
+		this._onDrop(normEvt);
+		keyboardDrag = false;
+	},
+
+	_keyboardCancel: function (keyEvt) {
+		if (!keyboardDrag || !dragEl) {
+			keyboardDrag = false;
+			return;
+		}
+
+		// Restore the item to its original slot, mirroring pointer revert.
+		if (nextEl && nextEl.parentNode === rootEl) {
+			rootEl.insertBefore(dragEl, nextEl);
+		} else if (rootEl) {
+			rootEl.appendChild(dragEl);
+		}
+
+		parentEl = dragEl.parentNode;
+		newIndex = index(dragEl);
+		newDraggableIndex = index(dragEl, this.options.draggable);
+
+		if (dragEl.removeAttribute) {
+			dragEl.removeAttribute('aria-grabbed');
+		}
+
+		try {
+			dragEl.focus();
+		} catch (err) {
+		}
+
+		let normEvt = this._keyboardNormalizeEvent(keyEvt, dragEl);
+		this._onDrop(normEvt);
+		keyboardDrag = false;
+	},
+
 	_onDrop: function (/**Event*/evt) {
 		let el = this.el,
 			options = this.options;
@@ -1555,6 +1989,8 @@ Sortable.prototype = /** @lends Sortable.prototype */ {
 		Sortable.clone =
 		Sortable.active = null;
 
+		keyboardDrag = false;
+
 		let el = this.el;
 		savedInputChecked.forEach(function (checkEl) {
 			if (el.contains(checkEl)) {
@@ -1696,6 +2132,8 @@ Sortable.prototype = /** @lends Sortable.prototype */ {
 		off(el, 'mousedown', this._onTapStart);
 		off(el, 'touchstart', this._onTapStart);
 		off(el, 'pointerdown', this._onTapStart);
+		off(el, 'keydown', this._onKeyDown);
+		this._teardownKeyboard();
 
 		if (this.nativeDraggable) {
 			off(el, 'dragover', this);
@@ -1807,6 +2245,29 @@ function _disableDraggable(el) {
 
 function _unsilent() {
 	_silent = false;
+}
+
+/**
+ * Normalizes a KeyboardEvent's key value (with keyCode fallback) so the
+ * keyboard path works across browsers and synthetic event dispatches.
+ * @param  {KeyboardEvent} evt
+ * @return {String}
+ */
+function _keyboardEventKey(evt) {
+	if (evt && evt.key) {
+		return evt.key;
+	}
+
+	switch (evt && evt.keyCode) {
+		case 32: return ' ';
+		case 13: return 'Enter';
+		case 27: return 'Escape';
+		case 37: return 'ArrowLeft';
+		case 38: return 'ArrowUp';
+		case 39: return 'ArrowRight';
+		case 40: return 'ArrowDown';
+		default: return '';
+	}
 }
 
 function _ghostIsFirst(evt, vertical, sortable) {
